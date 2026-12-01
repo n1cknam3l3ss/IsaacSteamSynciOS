@@ -187,6 +187,11 @@ pub unsafe extern "C" fn ICSCoreRestoreBackup(backup_id: *const c_char) -> bool 
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ICSCoreConvertLocalRepPlus() -> bool {
+    engine().is_some_and(|engine| engine.convert_local_rep_plus())
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ICSCorePreflight(timeout_ms: u64) -> bool {
     let Some(engine) = engine() else {
         return false;

@@ -185,9 +185,9 @@ static NSDictionary *ICSFindSlot(NSArray *items, NSUInteger slot) {
         return @[@"Cancel Steam Sign-In"];
     }
     if ([self.status[@"account_connected"] boolValue]) {
-        return @[@"Disconnect Steam Account", @"Sync Now", @"Force Push…", @"Force Pull…"];
+        return @[@"Disconnect Steam Account", @"Sync Now", @"Force Push…", @"Force Pull…", @"Convert Local Rep+ Saves"];
     }
-    return @[@"Connect Steam Account"];
+    return @[@"Connect Steam Account", @"Convert Local Rep+ Saves"];
 }
 
 - (void)refresh {
@@ -415,6 +415,12 @@ static NSDictionary *ICSFindSlot(NSArray *items, NSUInteger slot) {
             [self chooseSlotForLocal:YES];
         } else if ([action isEqualToString:@"Force Pull…"]) {
             [self chooseSlotForLocal:NO];
+        } else if ([action isEqualToString:@"Convert Local Rep+ Saves"]) {
+            [self confirm:@"Convert local Rep+ saves?" message:@"Scans Documents and Library for rep+persistentgamedata*.dat files, backs them up (along with any existing rep_persistentgamedata*.dat), preserves Rep+ achievements/counters/10R sections for future Steam sync, and writes iOS-compatible rep_persistentgamedata*.dat saves." destructive:NO action:^{
+                if (!ICSCoreConvertLocalRepPlus()) {
+                    [self alert:@"Busy" message:@"Another operation is currently in progress. Try again in a moment."];
+                }
+            }];
         }
     } else if (indexPath.section == 2) {
         NSUInteger slot = indexPath.row + 1;

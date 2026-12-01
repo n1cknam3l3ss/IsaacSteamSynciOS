@@ -152,6 +152,82 @@ pub fn locate_save_path_for_restore(
     Ok(destination)
 }
 
+/// Locate all `rep+persistentgamedata{1..3}.dat` files inside the iOS sandbox
+/// (excluding our internal `IsaacCloudSync` backup tree).
+pub fn discover_local_rep_plus_paths(home: &Path) -> Result<Vec<(u8, PathBuf)>> {
+    let roots = [home.join("Documents"), home.join("Library")];
+    let mut found = Vec::new();
+    for slot in 1..=3 {
+        let target_name = format!("rep+persistentgamedata{slot}.dat");
+        let mut candidates = Vec::new();
+        for root in &roots {
+            if root.is_dir() {
+                walk_restore_candidates(root, slot, 0, &mut candidates)?;
+            }
+        }
+        for path in candidates {
+            if path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(&target_name))
+            {
+                found.push((slot, path));
+            }
+        }
+    }
+    found.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    Ok(found)
+}
+
+/// Choose the live `rep_persistentgamedata{slot}.dat` path for a converted
+/// local Rep+ save: reuse an existing Repentance save in the sandbox when
+/// present, otherwise write into `Documents/Repentance/` (or alongside the
+/// source file if that directory does not exist).
+pub fn destination_for_converted_rep_plus(
+    home: &Path,
+    slot: u8,
+    source_path: &Path,
+) -> Result<PathBuf> {
+    let preferred = format!("rep_persistentgamedata{slot}.dat");
+    let roots = [home.join("Documents"), home.join("Library")];
+    let mut existing = Vec::new();
+    for root in roots {
+        if root.is_dir() {
+            walk_restore_candidates(&root, slot, 0, &mut existing)?;
+        }
+    }
+    existing.retain(|path| {
+        path.file_name()
+            .and_then(|value| value.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(&preferred))
+    });
+    if !existing.is_empty() {
+        existing.sort_by(|left, right| {
+            restore_path_rank(left, &preferred)
+                .cmp(&restore_path_rank(right, &preferred))
+                .then_with(|| left.cmp(right))
+        });
+        let best = existing[0].clone();
+        let best_rank = restore_path_rank(&best, &preferred);
+        if existing
+            .iter()
+            .skip(1)
+            .any(|candidate| restore_path_rank(candidate, &preferred) == best_rank)
+        {
+            bail!("multiple equally preferred live Repentance saves found for slot {slot}");
+        }
+        return Ok(best);
+    }
+
+    let repentance_dir = home.join("Documents/Repentance");
+    if repentance_dir.is_dir() {
+        Ok(repentance_dir.join(preferred))
+    } else {
+        let parent = source_path.parent().unwrap_or(home);
+        Ok(parent.join(preferred))
+    }
+}
+
 fn walk_restore_candidates(
     dir: &Path,
     slot: u8,

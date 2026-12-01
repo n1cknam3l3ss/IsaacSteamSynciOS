@@ -2,16 +2,15 @@ use crate::{
     achievements, atomic,
     backups::BackupManager,
     isaac_format::{
-        SaveEncoding, canonical_identity_for_path, canonicalize_save,
-        convert_rep_plus_to_rep, convert_rep_to_rep_plus,
-        convert_rep_to_rep_plus_with_extra, extract_rep_plus_extra,
-        load_repplus_extra, save_repplus_extra, is_rep_plus_save,
+        SaveEncoding, canonical_identity_for_path, canonical_identity_for_path_once,
+        canonicalize_save, convert_rep_plus_to_rep, convert_rep_to_rep_plus_with_extra,
+        extract_rep_plus_extra, is_rep_plus_save, load_repplus_extra, save_repplus_extra,
     },
     keychain,
     local::{
-        discover_saves, discover_saves_for_slots, discover_saves_immediate, identity_for_bytes,
-        identity_for_path, locate_save_path_for_restore, unique_temp_path, unix_ms,
-        wait_for_stable_snapshot,
+        destination_for_converted_rep_plus, discover_local_rep_plus_paths, discover_saves,
+        discover_saves_for_slots, discover_saves_immediate, identity_for_bytes, identity_for_path,
+        locate_save_path_for_restore, unique_temp_path, unix_ms, wait_for_stable_snapshot,
     },
     logging::Logger,
     model::{
@@ -542,6 +541,110 @@ impl Engine {
             );
             Ok(())
         })
+    }
+
+    pub fn convert_local_rep_plus(self: &Arc<Self>) -> bool {
+        self.spawn_operation("converting", |engine| async move {
+            engine.convert_local_rep_plus_sync()?;
+            Ok(())
+        })
+    }
+
+    pub fn convert_local_rep_plus_sync(&self) -> Result<Vec<u8>> {
+        let found = discover_local_rep_plus_paths(&self.home)?;
+        if found.is_empty() {
+            self.update_status(|status| {
+                status.phase = "idle".to_owned();
+                status.detail =
+                    "No local Rep+ saves (rep+persistentgamedata*.dat) were found".to_owned();
+            });
+            self.logger.log(
+                "info",
+                "compatibility",
+                "local Rep+ conversion requested; no rep+persistentgamedata*.dat found",
+            );
+            return Ok(Vec::new());
+        }
+        for pair in found.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                bail!(
+                    "multiple local rep+persistentgamedata{}.dat files found for slot {}",
+                    pair[0].0,
+                    pair[0].0
+                );
+            }
+        }
+
+        let _replacement_guard = self
+            .replacement_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let manager = BackupManager::new(&self.support);
+        let operation_id = Uuid::new_v4().to_string();
+        let mut converted_slots = Vec::with_capacity(found.len());
+
+        for (slot, src_path) in &found {
+            let raw = fs::read(src_path)
+                .with_context(|| format!("read local Rep+ save {}", src_path.display()))?;
+            let canonical = canonicalize_save(&raw)
+                .with_context(|| format!("validate local Rep+ save slot {slot}"))?;
+            manager.backup_file(src_path, *slot, BackupSource::Manual, &operation_id)?;
+
+            if is_rep_plus_save(&canonical.bytes)
+                && let Some(extra) = extract_rep_plus_extra(&canonical.bytes)
+            {
+                let mut stored = load_repplus_extra(&self.support, *slot);
+                stored.merge(&extra);
+                save_repplus_extra(&self.support, *slot, &stored)?;
+            }
+
+            let converted = convert_rep_plus_to_rep(&canonical.bytes)?;
+            let dest_path = destination_for_converted_rep_plus(&self.home, *slot, src_path)?;
+            if dest_path.exists() && dest_path != *src_path {
+                manager.backup_file(&dest_path, *slot, BackupSource::Manual, &operation_id)?;
+            }
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            atomic::write_bytes(&dest_path, &converted)?;
+            let _ = canonical_identity_for_path_once(&dest_path)
+                .with_context(|| format!("verify converted Repentance save for slot {slot}"))?;
+            if dest_path != *src_path {
+                fs::remove_file(src_path).with_context(|| {
+                    format!(
+                        "remove original Rep+ file after conversion: {}",
+                        src_path.display()
+                    )
+                })?;
+            }
+            converted_slots.push(*slot);
+            self.logger.log(
+                "info",
+                "compatibility",
+                &format!(
+                    "slot={} converted local Rep+ save -> {}",
+                    slot,
+                    dest_path.display()
+                ),
+            );
+        }
+
+        let local = discover_saves_immediate(&self.home).unwrap_or_default();
+        let backup_count = manager.list()?.len();
+        let slot_list = converted_slots
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.update_status(|status| {
+            status.local_saves = local.iter().map(local_summary).collect();
+            status.backup_count = backup_count;
+            status.phase = "restart_required".to_owned();
+            status.detail = format!(
+                "Converted local Rep+ save(s) for slot(s) {slot_list}; relaunch Isaac to load them"
+            );
+        });
+        Ok(converted_slots)
     }
 
     pub fn preflight(self: &Arc<Self>, timeout_ms: u64) -> bool {
@@ -1705,5 +1808,101 @@ fn safe_error(error: &anyhow::Error) -> String {
         "Steam network operation failed; local play is still available".to_owned()
     } else {
         message.chars().take(400).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isaac_format::{RepPlusExtra, write_valid_checksum_for_tests};
+
+    fn make_base_rep_save() -> Vec<u8> {
+        let mut rep = b"ISAACNGSAVE09R  ".to_vec();
+        rep.extend_from_slice(&0_u32.to_le_bytes());
+        rep.extend_from_slice(&1_u32.to_le_bytes());
+        rep.extend_from_slice(&638_u32.to_le_bytes());
+        rep.extend_from_slice(&638_u32.to_le_bytes());
+        let mut sec1 = vec![0_u8; 638];
+        sec1[1] = 1;
+        rep.extend_from_slice(&sec1);
+
+        rep.extend_from_slice(&2_u32.to_le_bytes());
+        rep.extend_from_slice(&1984_u32.to_le_bytes());
+        rep.extend_from_slice(&496_u32.to_le_bytes());
+        rep.extend_from_slice(&vec![0_u8; 1984]);
+
+        for section in 3_u32..=9 {
+            rep.extend_from_slice(&section.to_le_bytes());
+            rep.extend_from_slice(&0_u32.to_le_bytes());
+            rep.extend_from_slice(&0_u32.to_le_bytes());
+        }
+
+        rep.extend_from_slice(&10_u32.to_le_bytes());
+        rep.extend_from_slice(&(80_u32 * 4).to_le_bytes());
+        rep.extend_from_slice(&80_u32.to_le_bytes());
+        rep.extend_from_slice(&vec![0_u8; 80]);
+
+        rep.extend_from_slice(&11_u32.to_le_bytes());
+        rep.extend_from_slice(&0_u32.to_le_bytes());
+        rep.extend_from_slice(&4_u32.to_le_bytes());
+        for subtype in [4_u32, 2, 3, 1] {
+            rep.extend_from_slice(&subtype.to_le_bytes());
+            rep.extend_from_slice(&0_u32.to_le_bytes());
+        }
+        rep.extend_from_slice(&[0_u8; 8]);
+        write_valid_checksum_for_tests(&mut rep);
+        rep
+    }
+
+    #[test]
+    fn converts_local_rep_plus_10r_saves_and_preserves_extra() {
+        let home = std::env::temp_dir().join(format!("isaaccloud-local-conv-{}", Uuid::new_v4()));
+        let docs = home.join("Documents");
+        let rep_dir = docs.join("Repentance");
+        fs::create_dir_all(&rep_dir).unwrap();
+
+        let existing_rep = make_base_rep_save();
+        let rep_dest = rep_dir.join("rep_persistentgamedata3.dat");
+        fs::write(&rep_dest, &existing_rep).unwrap();
+
+        let mut sec12 = vec![0_u8; 37];
+        sec12[1] = 1;
+        sec12[26] = 1;
+        let extra_in = RepPlusExtra {
+            extra_achievements: vec![1, 0, 0, 1],
+            extra_counters: 77_u32.to_le_bytes().to_vec(),
+            is_rep_plus_10r: true,
+            header_tag_10r: Some([0x22, 0x92, 0x04, 0xe8]),
+            sec10_extra: vec![1],
+            sec12_data: sec12.clone(),
+        };
+        let rep_plus_10r =
+            convert_rep_to_rep_plus_with_extra(&existing_rep, &extra_in, &[]).unwrap();
+        let rep_plus_src = docs.join("rep+persistentgamedata3.dat");
+        fs::write(&rep_plus_src, &rep_plus_10r).unwrap();
+
+        let engine = Engine::new(home.clone()).unwrap();
+        let converted = engine.convert_local_rep_plus_sync().unwrap();
+        assert_eq!(converted, vec![3]);
+        assert!(!rep_plus_src.exists());
+        assert!(rep_dest.exists());
+
+        let converted_bytes = fs::read(&rep_dest).unwrap();
+        assert!(!is_rep_plus_save(&converted_bytes));
+        assert!(converted_bytes.starts_with(b"ISAACNGSAVE09R  "));
+
+        let saved_extra = load_repplus_extra(&engine.support, 3);
+        assert!(saved_extra.is_rep_plus_10r);
+        assert_eq!(saved_extra.sec12_data, sec12);
+        assert_eq!(saved_extra.sec10_extra, vec![1]);
+
+        let unique = discover_saves(&home).unwrap();
+        assert_eq!(unique.len(), 1);
+        assert_eq!(unique[0].slot, 3);
+
+        let backups = BackupManager::new(&engine.support).list().unwrap();
+        assert_eq!(backups.len(), 2);
+
+        let _ = fs::remove_dir_all(home);
     }
 }

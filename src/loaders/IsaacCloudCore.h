@@ -22,6 +22,7 @@ void ICSCoreLog(const char *category, const char *message);
 bool ICSCoreResolve(uint8_t slot, bool useLocal);
 bool ICSCoreForce(uint8_t slot, bool useLocal);
 bool ICSCoreRestoreBackup(const char *backupID);
+bool ICSCoreConvertLocalRepPlus(void);
 bool ICSCorePreflight(uint64_t timeoutMilliseconds);
 bool ICSCoreSetSlotExcluded(uint8_t slot, bool excluded);
 bool ICSCoreIsSlotExcluded(uint8_t slot);

@@ -4,6 +4,7 @@ _ICSCoreConnectSteamWithPassword
 _ICSCoreCopyAchievementsJSON
 _ICSCoreCopyBackupsJSON
 _ICSCoreCopyStatusJSON
+_ICSCoreConvertLocalRepPlus
 _ICSCoreDisconnectSteam
 _ICSCoreSetForeground
 _ICSCoreSubmitSteamGuardCode

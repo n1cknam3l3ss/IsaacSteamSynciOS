@@ -8,9 +8,17 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, thread, time::Duration};
 
 const REPENTANCE_MAGIC: &[u8; 16] = b"ISAACNGSAVE09R  ";
+const REPENTANCE_MAGIC_10: &[u8; 16] = b"ISAACNGSAVE10R  ";
 const MAX_SAVE_SIZE: usize = 32 * 1024 * 1024;
-const SECTION_COUNT: u32 = 11;
+const BASE_SECTION_COUNT: u32 = 11;
 const TRAILER_SIZE: usize = 8;
+const REPENTANCE_ACHIEVEMENT_COUNT: usize = 638;
+const REP_PLUS_ACHIEVEMENT_COUNT: usize = 642;
+const REPENTANCE_COUNTER_COUNT: usize = 496;
+const REP_PLUS_COUNTER_COUNT: usize = 523;
+const REPENTANCE_SEC10_COUNT: usize = 80;
+const REP_PLUS_10R_SEC10_COUNT: usize = 81;
+const REP_PLUS_10R_SEC12_COUNT: usize = 37;
 // Native Isaac may rewrite the three persistent files sequentially for about
 // six seconds during cold startup. The UIKit startup gate is bounded at 25
 // seconds, so allow up to 12 seconds for a complete, structurally valid
@@ -69,18 +77,29 @@ pub struct CanonicalSave {
     pub encoding: SaveEncoding,
 }
 
+fn is_canonical_header(bytes: &[u8]) -> bool {
+    bytes.starts_with(REPENTANCE_MAGIC) || bytes.starts_with(REPENTANCE_MAGIC_10)
+}
+
 /// Returns the normal Steam/Windows representation of a Repentance save.
 ///
 /// Native iOS Isaac writes the complete normal save stream as a raw LZ4 block
 /// (without an LZ4 frame header). Windows Isaac expects the decoded stream to
-/// begin directly with `ISAACNGSAVE09R  `. Steam downloads are already in that
-/// decoded representation, and native iOS Isaac accepts either representation.
+/// begin directly with `ISAACNGSAVE09R  ` or `ISAACNGSAVE10R  `. Steam
+/// downloads are already in that decoded representation, and native iOS Isaac
+/// accepts the `09R` representation.
 pub fn is_rep_plus_save(bytes: &[u8]) -> bool {
     if bytes.len() < 32 {
         return false;
     }
+    if bytes.starts_with(REPENTANCE_MAGIC_10) {
+        return true;
+    }
+    if !bytes.starts_with(REPENTANCE_MAGIC) {
+        return false;
+    }
     let count = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
-    count >= 642
+    count >= REP_PLUS_ACHIEVEMENT_COUNT as u32
 }
 
 pub fn convert_rep_plus_to_rep(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -89,25 +108,60 @@ pub fn convert_rep_plus_to_rep(bytes: &[u8]) -> Result<Vec<u8>> {
     if !is_rep_plus_save(data) {
         return Ok(data.clone());
     }
-    if data.len() < 2778 + 8 + 4 {
+    let parsed = parse_canonical(data)?;
+    let sec1 = parsed.sections.first().context("missing section 1")?;
+    let sec2 = parsed.sections.get(1).context("missing section 2")?;
+    let sec10 = parsed.sections.get(9).context("missing section 10")?;
+    let sec11 = parsed.sections.get(10).context("missing section 11")?;
+    if sec1.payload.len() < REPENTANCE_ACHIEVEMENT_COUNT
+        || sec2.payload.len() < REPENTANCE_COUNTER_COUNT * 4
+    {
         bail!("save data truncated for Rep+ format");
     }
-    let mut out = Vec::with_capacity(14548);
+
+    let mut out = Vec::with_capacity(data.len());
     out.extend_from_slice(REPENTANCE_MAGIC);
-    out.extend_from_slice(&data[16..20]);
+    if parsed.magic == *REPENTANCE_MAGIC_10 {
+        out.extend_from_slice(&[0_u8; 4]);
+    } else {
+        out.extend_from_slice(&parsed.header_tag);
+    }
+
     // Sec 1 (638 achievements)
-    out.extend_from_slice(&1_u32.to_le_bytes());
-    out.extend_from_slice(&638_u32.to_le_bytes());
-    out.extend_from_slice(&638_u32.to_le_bytes());
-    out.extend_from_slice(&data[32..32 + 638]);
+    write_section(
+        &mut out,
+        1,
+        REPENTANCE_ACHIEVEMENT_COUNT as u32,
+        REPENTANCE_ACHIEVEMENT_COUNT as u32,
+        &sec1.payload[..REPENTANCE_ACHIEVEMENT_COUNT],
+    );
     // Sec 2 (496 counters)
-    out.extend_from_slice(&2_u32.to_le_bytes());
-    out.extend_from_slice(&1984_u32.to_le_bytes());
-    out.extend_from_slice(&496_u32.to_le_bytes());
-    out.extend_from_slice(&data[686..686 + 496 * 4]);
-    // Sec 3..11 and trailer
-    out.extend_from_slice(&data[2778..data.len() - 4]);
-    // CRC32
+    write_section(
+        &mut out,
+        2,
+        (REPENTANCE_COUNTER_COUNT * 4) as u32,
+        REPENTANCE_COUNTER_COUNT as u32,
+        &sec2.payload[..REPENTANCE_COUNTER_COUNT * 4],
+    );
+    // Sec 3..9
+    for sec in &parsed.sections[2..9] {
+        write_section(&mut out, sec.section_type, sec.block_size, sec.count, sec.payload);
+    }
+    // Sec 10 (trimmed to 80 entries for 09R compatibility)
+    let sec10_count = (sec10.count as usize)
+        .min(REPENTANCE_SEC10_COUNT)
+        .min(sec10.payload.len());
+    write_section(
+        &mut out,
+        10,
+        (sec10_count as u32).saturating_mul(4),
+        sec10_count as u32,
+        &sec10.payload[..sec10_count],
+    );
+    // Sec 11 (Bestiary); Sec 12 (10R-only) is intentionally omitted for 09R iOS.
+    write_section(&mut out, sec11.section_type, sec11.block_size, sec11.count, sec11.payload);
+    out.extend_from_slice(&parsed.trailer_tag);
+
     let checksum = isaac_crc32(&out[16..], 0xfedc_ba76);
     out.extend_from_slice(&checksum.to_le_bytes());
     validate_canonical(&out)?;
@@ -116,8 +170,18 @@ pub fn convert_rep_plus_to_rep(bytes: &[u8]) -> Result<Vec<u8>> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RepPlusExtra {
+    #[serde(default)]
     pub extra_achievements: Vec<u8>,
+    #[serde(default)]
     pub extra_counters: Vec<u8>,
+    #[serde(default)]
+    pub is_rep_plus_10r: bool,
+    #[serde(default)]
+    pub header_tag_10r: Option<[u8; 4]>,
+    #[serde(default)]
+    pub sec10_extra: Vec<u8>,
+    #[serde(default)]
+    pub sec12_data: Vec<u8>,
 }
 
 impl RepPlusExtra {
@@ -138,6 +202,24 @@ impl RepPlusExtra {
                 let max_val = old_val.max(new_val);
                 self.extra_counters[i..i + 4].copy_from_slice(&max_val.to_le_bytes());
             }
+        }
+        self.is_rep_plus_10r |= other.is_rep_plus_10r;
+        if let Some(tag) = other.header_tag_10r
+            && (tag != [0; 4] || self.header_tag_10r.is_none())
+        {
+            self.header_tag_10r = Some(tag);
+        }
+        if self.sec10_extra.len() < other.sec10_extra.len() {
+            self.sec10_extra.resize(other.sec10_extra.len(), 0);
+        }
+        for (i, &byte) in other.sec10_extra.iter().enumerate() {
+            self.sec10_extra[i] |= byte;
+        }
+        if self.sec12_data.len() < other.sec12_data.len() {
+            self.sec12_data.resize(other.sec12_data.len(), 0);
+        }
+        for (i, &byte) in other.sec12_data.iter().enumerate() {
+            self.sec12_data[i] |= byte;
         }
     }
 }
@@ -162,14 +244,41 @@ pub fn load_repplus_extra(support_dir: &Path, slot: u8) -> RepPlusExtra {
 pub fn extract_rep_plus_extra(bytes: &[u8]) -> Option<RepPlusExtra> {
     let canonical = canonicalize_save(bytes).ok()?;
     let data = &canonical.bytes;
-    if !is_rep_plus_save(data) || data.len() < 2778 + 8 + 4 {
+    if !is_rep_plus_save(data) {
         return None;
     }
-    let extra_achievements = data[670..674].to_vec();
-    let extra_counters = data[2670..2778].to_vec();
+    let parsed = parse_canonical(data).ok()?;
+    let sec1 = parsed.sections.first()?;
+    let sec2 = parsed.sections.get(1)?;
+    let sec10 = parsed.sections.get(9)?;
+    let sec12 = parsed.sections.get(11);
+
+    let extra_achievements = sec1
+        .payload
+        .get(REPENTANCE_ACHIEVEMENT_COUNT..)
+        .unwrap_or(&[])
+        .to_vec();
+    let extra_counters = sec2
+        .payload
+        .get(REPENTANCE_COUNTER_COUNT * 4..)
+        .unwrap_or(&[])
+        .to_vec();
+    let is_rep_plus_10r = parsed.magic == *REPENTANCE_MAGIC_10 || sec12.is_some();
+    let header_tag_10r = is_rep_plus_10r.then_some(parsed.header_tag);
+    let sec10_extra = sec10
+        .payload
+        .get(REPENTANCE_SEC10_COUNT..)
+        .unwrap_or(&[])
+        .to_vec();
+    let sec12_data = sec12.map(|s| s.payload.to_vec()).unwrap_or_default();
+
     Some(RepPlusExtra {
         extra_achievements,
         extra_counters,
+        is_rep_plus_10r,
+        header_tag_10r,
+        sec10_extra,
+        sec12_data,
     })
 }
 
@@ -179,110 +288,150 @@ pub fn convert_rep_to_rep_plus_with_extra(
     steam_unlocked_ids: &[u32],
 ) -> Result<Vec<u8>> {
     let canonical = canonicalize_save(bytes)?;
-    let mut data = canonical.bytes;
-    if is_rep_plus_save(&data) {
-        if data.len() < 2778 + 8 + 4 {
-            bail!("save data truncated for Rep+ format");
-        }
-        let mut modified = false;
+    let data = canonical.bytes;
+    let parsed = parse_canonical(&data)?;
+    let sec1 = parsed.sections.first().context("missing section 1")?;
+    let sec2 = parsed.sections.get(1).context("missing section 2")?;
+    let sec10 = parsed.sections.get(9).context("missing section 10")?;
+    let sec11 = parsed.sections.get(10).context("missing section 11")?;
+    let sec12 = parsed.sections.get(11);
 
-        // Check extra achievements from extra
-        for (i, &b) in extra.extra_achievements.iter().take(4).enumerate() {
-            if b == 1 && data[670 + i] != 1 {
-                data[670 + i] = 1;
-                modified = true;
-            }
-        }
-
-        // Check Steam unlocked achievements 638..=641
-        for &id in steam_unlocked_ids {
-            if (638..=641).contains(&id) {
-                let idx = (id - 638) as usize;
-                if data[670 + idx] != 1 {
-                    data[670 + idx] = 1;
-                    modified = true;
-                }
-            }
-        }
-
-        // Defeating Mom (achievement 1) unlocks "Read Up!" / item descriptions (achievement 641)
-        if data[32 + 1] == 1 && data[670 + 3] != 1 {
-            data[670 + 3] = 1;
-            modified = true;
-        }
-
-        // Check counters from extra
-        for i in (0..extra.extra_counters.len().min(108)).step_by(4) {
-            if i + 4 <= extra.extra_counters.len() && i + 4 <= 108 {
-                let extra_val = u32::from_le_bytes(extra.extra_counters[i..i + 4].try_into().unwrap());
-                let cur_val = u32::from_le_bytes(data[2670 + i..2670 + i + 4].try_into().unwrap());
-                if extra_val > cur_val {
-                    data[2670 + i..2670 + i + 4].copy_from_slice(&extra_val.to_le_bytes());
-                    modified = true;
-                }
-            }
-        }
-
-        if modified {
-            let checksum_offset = data.len() - 4;
-            let checksum = isaac_crc32(&data[16..checksum_offset], 0xfedc_ba76);
-            data[checksum_offset..].copy_from_slice(&checksum.to_le_bytes());
-            validate_canonical(&data)?;
-        }
-
-        return Ok(data);
-    }
-
-    if data.len() < 2666 + 8 + 4 {
+    if sec1.payload.len() < REPENTANCE_ACHIEVEMENT_COUNT
+        || sec2.payload.len() < REPENTANCE_COUNTER_COUNT * 4
+    {
         bail!("save data truncated for Repentance format");
     }
 
-    let mut extra_ach = if extra.extra_achievements.len() >= 4 {
-        extra.extra_achievements[..4].to_vec()
-    } else {
-        let mut a = extra.extra_achievements.clone();
-        a.resize(4, 0);
-        a
-    };
+    let want_10r = extra.is_rep_plus_10r
+        || parsed.magic == *REPENTANCE_MAGIC_10
+        || sec12.is_some()
+        || !extra.sec12_data.is_empty()
+        || !extra.sec10_extra.is_empty()
+        || sec10.payload.len() > REPENTANCE_SEC10_COUNT;
 
+    let mut sec1_out = vec![0_u8; REP_PLUS_ACHIEVEMENT_COUNT];
+    let copy_sec1 = sec1.payload.len().min(REP_PLUS_ACHIEVEMENT_COUNT);
+    sec1_out[..copy_sec1].copy_from_slice(&sec1.payload[..copy_sec1]);
+    for (i, &b) in extra.extra_achievements.iter().take(4).enumerate() {
+        if b == 1 {
+            sec1_out[REPENTANCE_ACHIEVEMENT_COUNT + i] = 1;
+        }
+    }
     for &id in steam_unlocked_ids {
         if (638..=641).contains(&id) {
-            let idx = (id - 638) as usize;
-            extra_ach[idx] = 1;
+            sec1_out[id as usize] = 1;
+        }
+    }
+    // Defeating Mom (achievement 1) unlocks "Read Up!" / item descriptions (achievement 641)
+    if sec1_out[1] == 1 {
+        sec1_out[641] = 1;
+    }
+
+    let mut sec2_out = vec![0_u8; REP_PLUS_COUNTER_COUNT * 4];
+    let copy_sec2 = sec2.payload.len().min(REP_PLUS_COUNTER_COUNT * 4);
+    sec2_out[..copy_sec2].copy_from_slice(&sec2.payload[..copy_sec2]);
+    let extra_cnt_base = REPENTANCE_COUNTER_COUNT * 4;
+    for i in (0..extra.extra_counters.len().min(108)).step_by(4) {
+        if i + 4 <= extra.extra_counters.len() && extra_cnt_base + i + 4 <= sec2_out.len() {
+            let extra_val = u32::from_le_bytes(extra.extra_counters[i..i + 4].try_into().unwrap());
+            let cur_val = u32::from_le_bytes(
+                sec2_out[extra_cnt_base + i..extra_cnt_base + i + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            if extra_val > cur_val {
+                sec2_out[extra_cnt_base + i..extra_cnt_base + i + 4]
+                    .copy_from_slice(&extra_val.to_le_bytes());
+            }
         }
     }
 
-    // Defeating Mom (achievement 1) unlocks "Read Up!" / item descriptions (achievement 641)
-    if data[32 + 1] == 1 {
-        extra_ach[3] = 1;
+    let target_sec10_len = if want_10r {
+        sec10
+            .payload
+            .len()
+            .max(REP_PLUS_10R_SEC10_COUNT)
+            .max(REPENTANCE_SEC10_COUNT + extra.sec10_extra.len())
+    } else {
+        sec10.payload.len()
+    };
+    let mut sec10_out = vec![0_u8; target_sec10_len];
+    sec10_out[..sec10.payload.len()].copy_from_slice(sec10.payload);
+    for (i, &b) in extra.sec10_extra.iter().enumerate() {
+        if REPENTANCE_SEC10_COUNT + i < sec10_out.len() {
+            sec10_out[REPENTANCE_SEC10_COUNT + i] |= b;
+        }
     }
 
-    let mut extra_cnt = if extra.extra_counters.len() >= 108 {
-        extra.extra_counters[..108].to_vec()
+    let sec12_out = if want_10r {
+        let base_sec12 = sec12.map(|s| s.payload).unwrap_or(&[]);
+        let target_sec12_len = base_sec12
+            .len()
+            .max(extra.sec12_data.len())
+            .max(REP_PLUS_10R_SEC12_COUNT);
+        let mut buf = vec![0_u8; target_sec12_len];
+        buf[..base_sec12.len()].copy_from_slice(base_sec12);
+        for (i, &b) in extra.sec12_data.iter().enumerate() {
+            buf[i] |= b;
+        }
+        Some(buf)
     } else {
-        let mut c = extra.extra_counters.clone();
-        c.resize(108, 0);
-        c
+        None
     };
 
-    let mut out = Vec::with_capacity(14660);
-    out.extend_from_slice(REPENTANCE_MAGIC);
-    out.extend_from_slice(&data[16..20]);
-    // Sec 1 (642 achievements)
-    out.extend_from_slice(&1_u32.to_le_bytes());
-    out.extend_from_slice(&642_u32.to_le_bytes());
-    out.extend_from_slice(&642_u32.to_le_bytes());
-    out.extend_from_slice(&data[32..32 + 638]);
-    out.extend_from_slice(&extra_ach);
-    // Sec 2 (523 counters)
-    out.extend_from_slice(&2_u32.to_le_bytes());
-    out.extend_from_slice(&2092_u32.to_le_bytes());
-    out.extend_from_slice(&523_u32.to_le_bytes());
-    out.extend_from_slice(&data[682..682 + 1984]);
-    out.extend_from_slice(&extra_cnt);
-    // Sec 3..11 and trailer
-    out.extend_from_slice(&data[2666..data.len() - 4]);
-    // CRC32
+    let target_magic = if want_10r {
+        REPENTANCE_MAGIC_10
+    } else {
+        REPENTANCE_MAGIC
+    };
+    let target_header_tag = if want_10r {
+        if parsed.magic == *REPENTANCE_MAGIC_10 && parsed.header_tag != [0; 4] {
+            parsed.header_tag
+        } else {
+            extra.header_tag_10r.unwrap_or(parsed.header_tag)
+        }
+    } else {
+        parsed.header_tag
+    };
+
+    let mut out = Vec::with_capacity(data.len() + 256);
+    out.extend_from_slice(target_magic);
+    out.extend_from_slice(&target_header_tag);
+    write_section(
+        &mut out,
+        1,
+        REP_PLUS_ACHIEVEMENT_COUNT as u32,
+        REP_PLUS_ACHIEVEMENT_COUNT as u32,
+        &sec1_out,
+    );
+    write_section(
+        &mut out,
+        2,
+        (REP_PLUS_COUNTER_COUNT * 4) as u32,
+        REP_PLUS_COUNTER_COUNT as u32,
+        &sec2_out,
+    );
+    for sec in &parsed.sections[2..9] {
+        write_section(&mut out, sec.section_type, sec.block_size, sec.count, sec.payload);
+    }
+    write_section(
+        &mut out,
+        10,
+        (sec10_out.len() as u32).saturating_mul(4),
+        sec10_out.len() as u32,
+        &sec10_out,
+    );
+    write_section(&mut out, sec11.section_type, sec11.block_size, sec11.count, sec11.payload);
+    if let Some(sec12_bytes) = sec12_out {
+        write_section(
+            &mut out,
+            12,
+            sec12_bytes.len() as u32,
+            sec12_bytes.len() as u32,
+            &sec12_bytes,
+        );
+    }
+    out.extend_from_slice(&parsed.trailer_tag);
     let checksum = isaac_crc32(&out[16..], 0xfedc_ba76);
     out.extend_from_slice(&checksum.to_le_bytes());
     validate_canonical(&out)?;
@@ -294,7 +443,7 @@ pub fn convert_rep_to_rep_plus(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn canonicalize_save(input: &[u8]) -> Result<CanonicalSave> {
-    if input.starts_with(REPENTANCE_MAGIC) {
+    if is_canonical_header(input) {
         validate_canonical(input)?;
         return Ok(CanonicalSave {
             bytes: input.to_vec(),
@@ -422,16 +571,40 @@ fn extended_length(input: &[u8], cursor: &mut usize, base: usize) -> Result<usiz
     }
 }
 
-fn validate_canonical(bytes: &[u8]) -> Result<()> {
-    if bytes.len() > MAX_SAVE_SIZE || !bytes.starts_with(REPENTANCE_MAGIC) {
+struct SectionSlice<'a> {
+    section_type: u32,
+    block_size: u32,
+    count: u32,
+    payload: &'a [u8],
+}
+
+struct ParsedSave<'a> {
+    magic: [u8; 16],
+    header_tag: [u8; 4],
+    sections: Vec<SectionSlice<'a>>,
+    trailer_tag: [u8; 4],
+}
+
+fn write_section(out: &mut Vec<u8>, section_type: u32, block_size: u32, count: u32, payload: &[u8]) {
+    out.extend_from_slice(&section_type.to_le_bytes());
+    out.extend_from_slice(&block_size.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
+fn parse_canonical(bytes: &[u8]) -> Result<ParsedSave<'_>> {
+    if bytes.len() > MAX_SAVE_SIZE || !is_canonical_header(bytes) || bytes.len() < 20 + TRAILER_SIZE {
         bail!("invalid Repentance save header or size");
     }
-    // Header (16) plus the save checksum (4).
+    let magic: [u8; 16] = bytes[..16].try_into().expect("16-byte magic");
+    let header_tag: [u8; 4] = bytes[16..20].try_into().expect("4-byte header tag");
     let mut cursor = 20usize;
-    for expected_type in 1..=SECTION_COUNT {
+    let mut sections = Vec::with_capacity(12);
+
+    for expected_type in 1..=BASE_SECTION_COUNT {
         let section_type = read_u32(bytes, &mut cursor)?;
-        let block_size = read_u32(bytes, &mut cursor)? as usize;
-        let count = read_u32(bytes, &mut cursor)? as usize;
+        let block_size = read_u32(bytes, &mut cursor)?;
+        let count = read_u32(bytes, &mut cursor)?;
         if section_type != expected_type {
             bail!("unexpected Repentance save section {section_type}");
         }
@@ -440,6 +613,7 @@ fn validate_canonical(bytes: &[u8]) -> Result<()> {
             if count != 4 {
                 bail!("unexpected Repentance bestiary section count");
             }
+            let payload_start = cursor;
             let mut bestiary_payload_size = 0usize;
             for expected_subtype in [4_u32, 2, 3, 1] {
                 let subtype = read_u32(bytes, &mut cursor)?;
@@ -452,24 +626,66 @@ fn validate_canonical(bytes: &[u8]) -> Result<()> {
                     .context("Repentance bestiary size overflow")?;
                 advance(bytes, &mut cursor, encoded_count.checked_mul(2))?;
             }
-            if bestiary_payload_size != block_size {
+            if bestiary_payload_size != block_size as usize {
                 bail!("Repentance bestiary section size mismatch");
             }
+            sections.push(SectionSlice {
+                section_type,
+                block_size,
+                count,
+                payload: &bytes[payload_start..cursor],
+            });
             continue;
         }
 
         let body_size = match section_type {
-            1 => Some(block_size),
-            2 | 3 | 8 | 9 => count.checked_mul(4),
-            4..=7 | 10 => Some(count),
+            1 => Some(block_size as usize),
+            2 | 3 | 8 | 9 => (count as usize).checked_mul(4),
+            4..=7 | 10 => Some(count as usize),
             _ => None,
         }
         .context("Repentance section size overflow")?;
+        let payload_start = cursor;
         advance(bytes, &mut cursor, Some(body_size))?;
+        sections.push(SectionSlice {
+            section_type,
+            block_size,
+            count,
+            payload: &bytes[payload_start..cursor],
+        });
     }
+
+    if magic == *REPENTANCE_MAGIC_10
+        && bytes
+            .len()
+            .checked_sub(cursor)
+            .is_some_and(|rem| rem > TRAILER_SIZE)
+    {
+        let section_type = read_u32(bytes, &mut cursor)?;
+        let block_size = read_u32(bytes, &mut cursor)?;
+        let count = read_u32(bytes, &mut cursor)?;
+        if section_type != 12 {
+            bail!("unexpected Repentance save section {section_type}");
+        }
+        if block_size != count && block_size != count.saturating_mul(4) {
+            bail!("unexpected Repentance section 12 header");
+        }
+        let payload_start = cursor;
+        advance(bytes, &mut cursor, Some(count as usize))?;
+        sections.push(SectionSlice {
+            section_type,
+            block_size,
+            count,
+            payload: &bytes[payload_start..cursor],
+        });
+    }
+
     if bytes.len().checked_sub(cursor) != Some(TRAILER_SIZE) {
         bail!("unexpected data after Repentance save sections");
     }
+    let trailer_tag: [u8; 4] = bytes[cursor..cursor + 4]
+        .try_into()
+        .expect("four-byte trailer tag");
     let checksum_offset = bytes.len() - 4;
     let stored = u32::from_le_bytes(
         bytes[checksum_offset..]
@@ -480,7 +696,16 @@ fn validate_canonical(bytes: &[u8]) -> Result<()> {
     if stored != computed {
         bail!("Repentance save checksum mismatch");
     }
-    Ok(())
+    Ok(ParsedSave {
+        magic,
+        header_tag,
+        sections,
+        trailer_tag,
+    })
+}
+
+fn validate_canonical(bytes: &[u8]) -> Result<()> {
+    parse_canonical(bytes).map(|_| ())
 }
 
 fn isaac_crc32(bytes: &[u8], start: u32) -> u32 {
@@ -710,5 +935,91 @@ mod tests {
         write_valid_checksum_for_tests(&mut corrupted_rep_plus);
         let healed = convert_rep_to_rep_plus_with_extra(&corrupted_rep_plus, &blank_extra, &[]).expect("healed");
         assert_eq!(healed[670 + 3], 1); // healed back to 1!
+    }
+
+    #[test]
+    fn roundtrip_rep_plus_10r_preserves_sec10_sec12_and_header_tag() {
+        let mut rep_plus_10r = REPENTANCE_MAGIC_10.to_vec();
+        rep_plus_10r.extend_from_slice(&0xe804_9222_u32.to_le_bytes());
+
+        // Sec 1 (642 entries)
+        let mut sec1_data = vec![0_u8; 642];
+        sec1_data[1] = 1;
+        sec1_data[638] = 1;
+        sec1_data[641] = 1;
+        write_section(&mut rep_plus_10r, 1, 642, 642, &sec1_data);
+
+        // Sec 2 (523 counters)
+        let mut sec2_data = vec![0_u8; 2092];
+        sec2_data[496 * 4..496 * 4 + 4].copy_from_slice(&99_u32.to_le_bytes());
+        write_section(&mut rep_plus_10r, 2, 2092, 523, &sec2_data);
+
+        // Sec 3..9
+        for section in 3_u32..=9 {
+            write_section(&mut rep_plus_10r, section, 0, 0, &[]);
+        }
+
+        // Sec 10 (81 entries in 10R)
+        let mut sec10_data = vec![0_u8; 81];
+        sec10_data[80] = 1;
+        write_section(&mut rep_plus_10r, 10, 81 * 4, 81, &sec10_data);
+
+        // Sec 11
+        let mut sec11_payload = Vec::new();
+        for subtype in [4_u32, 2, 3, 1] {
+            sec11_payload.extend_from_slice(&subtype.to_le_bytes());
+            sec11_payload.extend_from_slice(&0_u32.to_le_bytes());
+        }
+        write_section(&mut rep_plus_10r, 11, 0, 4, &sec11_payload);
+
+        // Sec 12 (37 entries in 10R)
+        let mut sec12_data = vec![0_u8; 37];
+        sec12_data[1] = 1;
+        sec12_data[26] = 1;
+        write_section(&mut rep_plus_10r, 12, 37, 37, &sec12_data);
+
+        rep_plus_10r.extend_from_slice(&0x0000_83d3_u32.to_le_bytes());
+        rep_plus_10r.extend_from_slice(&0_u32.to_le_bytes());
+        write_valid_checksum_for_tests(&mut rep_plus_10r);
+
+        assert!(is_rep_plus_save(&rep_plus_10r));
+        assert_eq!(
+            canonicalize_save(&rep_plus_10r).unwrap().encoding,
+            SaveEncoding::SteamCanonical
+        );
+
+        let extra = extract_rep_plus_extra(&rep_plus_10r).expect("extract 10R extra");
+        assert!(extra.is_rep_plus_10r);
+        assert_eq!(extra.header_tag_10r, Some([0x22, 0x92, 0x04, 0xe8]));
+        assert_eq!(extra.sec10_extra, vec![1]);
+        assert_eq!(extra.sec12_data, sec12_data);
+
+        // Convert PC 10R -> iOS 09R
+        let mut ios_rep = convert_rep_plus_to_rep(&rep_plus_10r).expect("convert 10R to 09R");
+        assert!(ios_rep.starts_with(REPENTANCE_MAGIC));
+        assert_eq!(&ios_rep[16..20], &[0, 0, 0, 0]);
+        assert!(!is_rep_plus_save(&ios_rep));
+        let ios_parsed = parse_canonical(&ios_rep).unwrap();
+        assert_eq!(ios_parsed.sections.len(), 11);
+        assert_eq!(ios_parsed.sections[9].count, 80);
+
+        // Simulate iOS LZ4 encoding + unlocking achievement 100 on iOS
+        ios_rep[32 + 100] = 1;
+        write_valid_checksum_for_tests(&mut ios_rep);
+        let ios_lz4 = literal_only_lz4(&ios_rep);
+
+        // Convert iOS 09R (LZ4) -> PC 10R with preserved extra
+        let restored = convert_rep_to_rep_plus_with_extra(&ios_lz4, &extra, &[])
+            .expect("restore 10R from iOS");
+        assert!(restored.starts_with(REPENTANCE_MAGIC_10));
+        assert_eq!(restored[32 + 100], 1);
+        assert_eq!(restored[32 + 638], 1);
+        assert_eq!(restored[32 + 641], 1);
+
+        // Verify exact match with original 10R save once achievement 100 is aligned
+        let mut expected = rep_plus_10r.clone();
+        expected[32 + 100] = 1;
+        write_valid_checksum_for_tests(&mut expected);
+        assert_eq!(restored, expected);
     }
 }
