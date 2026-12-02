@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, thread, time::Duration};
+use std::{collections::BTreeMap, fs, path::Path, thread, time::Duration};
 
 const REPENTANCE_MAGIC: &[u8; 16] = b"ISAACNGSAVE09R  ";
 const REPENTANCE_MAGIC_10: &[u8; 16] = b"ISAACNGSAVE10R  ";
@@ -19,6 +19,16 @@ const REP_PLUS_COUNTER_COUNT: usize = 523;
 const REPENTANCE_SEC10_COUNT: usize = 80;
 const REP_PLUS_10R_SEC10_COUNT: usize = 81;
 const REP_PLUS_10R_SEC12_COUNT: usize = 37;
+// Exact EventCounter::PROGRESSION_* ranges across all 34 characters (408 counters total).
+// Non-progression stats in gaps (kills, streaks, Greed coin donations) stay untouched.
+const PROGRESSION_COUNTER_RANGES: &[(usize, usize)] = &[
+    (27, 110),
+    (116, 157),
+    (173, 186),
+    (203, 211),
+    (213, 384),
+    (404, 490),
+];
 // Native Isaac may rewrite the three persistent files sequentially for about
 // six seconds during cold startup. The UIKit startup gate is bounded at 25
 // seconds, so allow up to 12 seconds for a complete, structurally valid
@@ -102,6 +112,103 @@ pub fn is_rep_plus_save(bytes: &[u8]) -> bool {
     count >= REP_PLUS_ACHIEVEMENT_COUNT as u32
 }
 
+fn is_progression_counter_index(idx: usize) -> bool {
+    PROGRESSION_COUNTER_RANGES
+        .iter()
+        .any(|&(start, end)| (start..=end).contains(&idx))
+}
+
+fn normalize_progression_mark_for_rep(value: u32) -> u32 {
+    // Rep+ stores completion bitmasks such as 3 (1|2) for Hard and 4/5/7 for Online co-op marks.
+    // iOS 09R renders Delirium's post-it strictly for 1 (Normal) / 2 (Hard) and ignores 3/5/7.
+    if matches!(value, 3..=15) {
+        if (value & 2) != 0 { 2 } else { 1 }
+    } else {
+        value
+    }
+}
+
+fn extract_progression_marks_from_sec2(sec2_payload: &[u8]) -> BTreeMap<u16, u32> {
+    let mut marks = BTreeMap::new();
+    for &(start, end) in PROGRESSION_COUNTER_RANGES {
+        for idx in start..=end {
+            let offset = idx * 4;
+            let Some(slice) = sec2_payload.get(offset..offset + 4) else {
+                break;
+            };
+            let val = u32::from_le_bytes(slice.try_into().expect("4-byte counter slice"));
+            if matches!(val, 3..=15) {
+                marks.insert(idx as u16, val);
+            }
+        }
+    }
+    marks
+}
+
+fn normalize_sec2_progression_marks(sec2_payload: &mut [u8]) -> bool {
+    let mut changed = false;
+    for &(start, end) in PROGRESSION_COUNTER_RANGES {
+        for idx in start..=end {
+            let offset = idx * 4;
+            let Some(slice) = sec2_payload.get_mut(offset..offset + 4) else {
+                break;
+            };
+            let val = u32::from_le_bytes(slice.try_into().expect("4-byte counter slice"));
+            let normalized = normalize_progression_mark_for_rep(val);
+            if normalized != val {
+                slice.copy_from_slice(&normalized.to_le_bytes());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn build_rep_09r_from_parsed(
+    parsed: &ParsedSave<'_>,
+    header_tag: [u8; 4],
+    sec1_payload: &[u8],
+    sec2_payload: &[u8],
+    sec10_payload: &[u8],
+    sec10_count: u32,
+) -> Result<Vec<u8>> {
+    let sec11 = parsed.sections.get(10).context("missing section 11")?;
+    let mut out = Vec::with_capacity(20 + sec1_payload.len() + sec2_payload.len() + 2048);
+    out.extend_from_slice(REPENTANCE_MAGIC);
+    out.extend_from_slice(&header_tag);
+    write_section(
+        &mut out,
+        1,
+        REPENTANCE_ACHIEVEMENT_COUNT as u32,
+        REPENTANCE_ACHIEVEMENT_COUNT as u32,
+        sec1_payload,
+    );
+    write_section(
+        &mut out,
+        2,
+        sec2_payload.len() as u32,
+        (sec2_payload.len() / 4) as u32,
+        sec2_payload,
+    );
+    for sec in &parsed.sections[2..9] {
+        write_section(&mut out, sec.section_type, sec.block_size, sec.count, sec.payload);
+    }
+    write_section(
+        &mut out,
+        10,
+        sec10_count.saturating_mul(4),
+        sec10_count,
+        sec10_payload,
+    );
+    write_section(&mut out, sec11.section_type, sec11.block_size, sec11.count, sec11.payload);
+    out.extend_from_slice(&parsed.trailer_tag);
+
+    let checksum = isaac_crc32(&out[16..], 0xfedc_ba76);
+    out.extend_from_slice(&checksum.to_le_bytes());
+    validate_canonical(&out)?;
+    Ok(out)
+}
+
 pub fn convert_rep_plus_to_rep(bytes: &[u8]) -> Result<Vec<u8>> {
     let canonical = canonicalize_save(bytes)?;
     let data = &canonical.bytes;
@@ -112,60 +219,71 @@ pub fn convert_rep_plus_to_rep(bytes: &[u8]) -> Result<Vec<u8>> {
     let sec1 = parsed.sections.first().context("missing section 1")?;
     let sec2 = parsed.sections.get(1).context("missing section 2")?;
     let sec10 = parsed.sections.get(9).context("missing section 10")?;
-    let sec11 = parsed.sections.get(10).context("missing section 11")?;
+    let _ = parsed.sections.get(10).context("missing section 11")?;
     if sec1.payload.len() < REPENTANCE_ACHIEVEMENT_COUNT
         || sec2.payload.len() < REPENTANCE_COUNTER_COUNT * 4
     {
         bail!("save data truncated for Rep+ format");
     }
 
-    let mut out = Vec::with_capacity(data.len());
-    out.extend_from_slice(REPENTANCE_MAGIC);
-    if parsed.magic == *REPENTANCE_MAGIC_10 {
-        out.extend_from_slice(&[0_u8; 4]);
+    let header_tag = if parsed.magic == *REPENTANCE_MAGIC_10 {
+        [0_u8; 4]
     } else {
-        out.extend_from_slice(&parsed.header_tag);
-    }
+        parsed.header_tag
+    };
+    let mut sec2_out = sec2.payload[..REPENTANCE_COUNTER_COUNT * 4].to_vec();
+    normalize_sec2_progression_marks(&mut sec2_out);
 
-    // Sec 1 (638 achievements)
-    write_section(
-        &mut out,
-        1,
-        REPENTANCE_ACHIEVEMENT_COUNT as u32,
-        REPENTANCE_ACHIEVEMENT_COUNT as u32,
-        &sec1.payload[..REPENTANCE_ACHIEVEMENT_COUNT],
-    );
-    // Sec 2 (496 counters)
-    write_section(
-        &mut out,
-        2,
-        (REPENTANCE_COUNTER_COUNT * 4) as u32,
-        REPENTANCE_COUNTER_COUNT as u32,
-        &sec2.payload[..REPENTANCE_COUNTER_COUNT * 4],
-    );
-    // Sec 3..9
-    for sec in &parsed.sections[2..9] {
-        write_section(&mut out, sec.section_type, sec.block_size, sec.count, sec.payload);
-    }
-    // Sec 10 (trimmed to 80 entries for 09R compatibility)
     let sec10_count = (sec10.count as usize)
         .min(REPENTANCE_SEC10_COUNT)
         .min(sec10.payload.len());
-    write_section(
-        &mut out,
-        10,
-        (sec10_count as u32).saturating_mul(4),
-        sec10_count as u32,
-        &sec10.payload[..sec10_count],
-    );
-    // Sec 11 (Bestiary); Sec 12 (10R-only) is intentionally omitted for 09R iOS.
-    write_section(&mut out, sec11.section_type, sec11.block_size, sec11.count, sec11.payload);
-    out.extend_from_slice(&parsed.trailer_tag);
 
-    let checksum = isaac_crc32(&out[16..], 0xfedc_ba76);
-    out.extend_from_slice(&checksum.to_le_bytes());
-    validate_canonical(&out)?;
-    Ok(out)
+    build_rep_09r_from_parsed(
+        &parsed,
+        header_tag,
+        &sec1.payload[..REPENTANCE_ACHIEVEMENT_COUNT],
+        &sec2_out,
+        &sec10.payload[..sec10_count],
+        sec10_count as u32,
+    )
+}
+
+/// Repairs an existing iOS `09R` save if Rep+ progression bitmasks (values `3..=15`) leaked into it.
+pub fn normalize_rep_progression_marks(bytes: &[u8]) -> Result<Option<(Vec<u8>, RepPlusExtra)>> {
+    let canonical = canonicalize_save(bytes)?;
+    let parsed = parse_canonical(&canonical.bytes)?;
+    let sec1 = parsed.sections.first().context("missing section 1")?;
+    let sec2 = parsed.sections.get(1).context("missing section 2")?;
+    let sec10 = parsed.sections.get(9).context("missing section 10")?;
+    if parsed.magic != *REPENTANCE_MAGIC || is_rep_plus_save(&canonical.bytes) {
+        return Ok(None);
+    }
+
+    let progression_marks = extract_progression_marks_from_sec2(sec2.payload);
+    if progression_marks.is_empty() {
+        return Ok(None);
+    }
+
+    let mut sec2_out = sec2.payload.to_vec();
+    if !normalize_sec2_progression_marks(&mut sec2_out) {
+        return Ok(None);
+    }
+
+    let out = build_rep_09r_from_parsed(
+        &parsed,
+        parsed.header_tag,
+        sec1.payload,
+        &sec2_out,
+        sec10.payload,
+        sec10.count,
+    )?;
+    Ok(Some((
+        out,
+        RepPlusExtra {
+            progression_marks,
+            ..Default::default()
+        },
+    )))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -182,6 +300,8 @@ pub struct RepPlusExtra {
     pub sec10_extra: Vec<u8>,
     #[serde(default)]
     pub sec12_data: Vec<u8>,
+    #[serde(default)]
+    pub progression_marks: BTreeMap<u16, u32>,
 }
 
 impl RepPlusExtra {
@@ -220,6 +340,10 @@ impl RepPlusExtra {
         }
         for (i, &byte) in other.sec12_data.iter().enumerate() {
             self.sec12_data[i] |= byte;
+        }
+        for (&idx, &val) in &other.progression_marks {
+            let entry = self.progression_marks.entry(idx).or_insert(0);
+            *entry |= val;
         }
     }
 }
@@ -271,6 +395,7 @@ pub fn extract_rep_plus_extra(bytes: &[u8]) -> Option<RepPlusExtra> {
         .unwrap_or(&[])
         .to_vec();
     let sec12_data = sec12.map(|s| s.payload.to_vec()).unwrap_or_default();
+    let progression_marks = extract_progression_marks_from_sec2(sec2.payload);
 
     Some(RepPlusExtra {
         extra_achievements,
@@ -279,6 +404,7 @@ pub fn extract_rep_plus_extra(bytes: &[u8]) -> Option<RepPlusExtra> {
         header_tag_10r,
         sec10_extra,
         sec12_data,
+        progression_marks,
     })
 }
 
@@ -343,6 +469,15 @@ pub fn convert_rep_to_rep_plus_with_extra(
                 sec2_out[extra_cnt_base + i..extra_cnt_base + i + 4]
                     .copy_from_slice(&extra_val.to_le_bytes());
             }
+        }
+    }
+    for (&idx, &extra_bits) in &extra.progression_marks {
+        let idx_usize = idx as usize;
+        if is_progression_counter_index(idx_usize) && (idx_usize + 1) * 4 <= sec2_out.len() {
+            let offset = idx_usize * 4;
+            let cur_val = u32::from_le_bytes(sec2_out[offset..offset + 4].try_into().unwrap());
+            let merged = cur_val | extra_bits;
+            sec2_out[offset..offset + 4].copy_from_slice(&merged.to_le_bytes());
         }
     }
 
@@ -1021,5 +1156,75 @@ mod tests {
         expected[32 + 100] = 1;
         write_valid_checksum_for_tests(&mut expected);
         assert_eq!(restored, expected);
+    }
+
+    #[test]
+    fn normalizes_rep_plus_progression_marks_for_ios_and_restores_roundtrip() {
+        let mut rep_plus_10r = REPENTANCE_MAGIC_10.to_vec();
+        rep_plus_10r.extend_from_slice(&0xe804_9222_u32.to_le_bytes());
+
+        let mut sec1_data = vec![0_u8; 642];
+        sec1_data[1] = 1;
+        sec1_data[641] = 1;
+        write_section(&mut rep_plus_10r, 1, 642, 642, &sec1_data);
+
+        let mut sec2_data = vec![0_u8; 2092];
+        // Delirium marks with Rep+ bitmasks: Isaac (173) = 3, Lost (183) = 3, Bethany (404) = 3
+        sec2_data[173 * 4..173 * 4 + 4].copy_from_slice(&3_u32.to_le_bytes());
+        sec2_data[183 * 4..183 * 4 + 4].copy_from_slice(&3_u32.to_le_bytes());
+        sec2_data[404 * 4..404 * 4 + 4].copy_from_slice(&3_u32.to_le_bytes());
+        // Online bits on T Azazel: Satan (261) = 7 (4|2|1), Lamb (318) = 5 (4|1)
+        sec2_data[261 * 4..261 * 4 + 4].copy_from_slice(&7_u32.to_le_bytes());
+        sec2_data[318 * 4..318 * 4 + 4].copy_from_slice(&5_u32.to_le_bytes());
+        // Non-progression stats (Delirium kills 187 = 8, Best Streak 23 = 3, Greed coins 159 = 5)
+        sec2_data[23 * 4..23 * 4 + 4].copy_from_slice(&3_u32.to_le_bytes());
+        sec2_data[159 * 4..159 * 4 + 4].copy_from_slice(&5_u32.to_le_bytes());
+        sec2_data[187 * 4..187 * 4 + 4].copy_from_slice(&8_u32.to_le_bytes());
+        write_section(&mut rep_plus_10r, 2, 2092, 523, &sec2_data);
+
+        for section in 3_u32..=9 {
+            write_section(&mut rep_plus_10r, section, 0, 0, &[]);
+        }
+        write_section(&mut rep_plus_10r, 10, 81 * 4, 81, &[0_u8; 81]);
+        let mut sec11_payload = Vec::new();
+        for subtype in [4_u32, 2, 3, 1] {
+            sec11_payload.extend_from_slice(&subtype.to_le_bytes());
+            sec11_payload.extend_from_slice(&0_u32.to_le_bytes());
+        }
+        write_section(&mut rep_plus_10r, 11, 0, 4, &sec11_payload);
+        write_section(&mut rep_plus_10r, 12, 37, 37, &[0_u8; 37]);
+        rep_plus_10r.extend_from_slice(&[0_u8; TRAILER_SIZE]);
+        write_valid_checksum_for_tests(&mut rep_plus_10r);
+
+        let extra = extract_rep_plus_extra(&rep_plus_10r).expect("extract extra");
+        assert_eq!(extra.progression_marks.get(&173), Some(&3));
+        assert_eq!(extra.progression_marks.get(&183), Some(&3));
+        assert_eq!(extra.progression_marks.get(&404), Some(&3));
+        assert_eq!(extra.progression_marks.get(&261), Some(&7));
+        assert_eq!(extra.progression_marks.get(&318), Some(&5));
+        assert!(!extra.progression_marks.contains_key(&23));
+        assert!(!extra.progression_marks.contains_key(&159));
+        assert!(!extra.progression_marks.contains_key(&187));
+
+        let ios_rep = convert_rep_plus_to_rep(&rep_plus_10r).expect("convert to ios 09r");
+        let parsed = parse_canonical(&ios_rep).unwrap();
+        let ios_sec2 = parsed.sections[1].payload;
+        let read_u32_at = |idx: usize| -> u32 {
+            u32::from_le_bytes(ios_sec2[idx * 4..idx * 4 + 4].try_into().unwrap())
+        };
+        // Normalized marks for iOS rendering
+        assert_eq!(read_u32_at(173), 2);
+        assert_eq!(read_u32_at(183), 2);
+        assert_eq!(read_u32_at(404), 2);
+        assert_eq!(read_u32_at(261), 2);
+        assert_eq!(read_u32_at(318), 1);
+        // Non-progression counters untouched
+        assert_eq!(read_u32_at(23), 3);
+        assert_eq!(read_u32_at(159), 5);
+        assert_eq!(read_u32_at(187), 8);
+
+        // Lossless restoration back to 10R
+        let restored = convert_rep_to_rep_plus_with_extra(&ios_rep, &extra, &[]).unwrap();
+        assert_eq!(restored, rep_plus_10r);
     }
 }

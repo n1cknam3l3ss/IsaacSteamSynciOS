@@ -4,7 +4,8 @@ use crate::{
     isaac_format::{
         SaveEncoding, canonical_identity_for_path, canonical_identity_for_path_once,
         canonicalize_save, convert_rep_plus_to_rep, convert_rep_to_rep_plus_with_extra,
-        extract_rep_plus_extra, is_rep_plus_save, load_repplus_extra, save_repplus_extra,
+        extract_rep_plus_extra, is_rep_plus_save, load_repplus_extra,
+        normalize_rep_progression_marks, save_repplus_extra,
     },
     keychain,
     local::{
@@ -551,8 +552,61 @@ impl Engine {
     }
 
     pub fn convert_local_rep_plus_sync(&self) -> Result<Vec<u8>> {
+        let _replacement_guard = self
+            .replacement_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let manager = BackupManager::new(&self.support);
+        let operation_id = Uuid::new_v4().to_string();
         let found = discover_local_rep_plus_paths(&self.home)?;
         if found.is_empty() {
+            let existing = discover_saves_immediate(&self.home)?;
+            let mut repaired_slots = Vec::new();
+            for save in existing {
+                let raw = match fs::read(&save.path) {
+                    Ok(bytes) => bytes,
+                    Err(_) => continue,
+                };
+                if let Ok(Some((normalized, extra))) = normalize_rep_progression_marks(&raw) {
+                    manager.backup_file(&save.path, save.slot, BackupSource::Manual, &operation_id)?;
+                    let mut stored = load_repplus_extra(&self.support, save.slot);
+                    stored.merge(&extra);
+                    save_repplus_extra(&self.support, save.slot, &stored)?;
+                    atomic::write_bytes(&save.path, &normalized)?;
+                    let _ = canonical_identity_for_path_once(&save.path).with_context(|| {
+                        format!("verify normalized Repentance save for slot {}", save.slot)
+                    })?;
+                    repaired_slots.push(save.slot);
+                    self.logger.log(
+                        "info",
+                        "compatibility",
+                        &format!(
+                            "slot={} normalized Rep+ progression marks in {}",
+                            save.slot,
+                            save.path.display()
+                        ),
+                    );
+                }
+            }
+            if !repaired_slots.is_empty() {
+                let local = discover_saves_immediate(&self.home).unwrap_or_default();
+                let backup_count = manager.list()?.len();
+                let slot_list = repaired_slots
+                    .iter()
+                    .map(u8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.update_status(|status| {
+                    status.local_saves = local.iter().map(local_summary).collect();
+                    status.backup_count = backup_count;
+                    status.phase = "restart_required".to_owned();
+                    status.detail = format!(
+                        "Fixed Rep+ completion marks for slot(s) {slot_list}; relaunch Isaac to load them"
+                    );
+                });
+                return Ok(repaired_slots);
+            }
+
             self.update_status(|status| {
                 status.phase = "idle".to_owned();
                 status.detail =
@@ -575,12 +629,6 @@ impl Engine {
             }
         }
 
-        let _replacement_guard = self
-            .replacement_guard
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let manager = BackupManager::new(&self.support);
-        let operation_id = Uuid::new_v4().to_string();
         let mut converted_slots = Vec::with_capacity(found.len());
 
         for (slot, src_path) in &found {
@@ -1875,6 +1923,7 @@ mod tests {
             header_tag_10r: Some([0x22, 0x92, 0x04, 0xe8]),
             sec10_extra: vec![1],
             sec12_data: sec12.clone(),
+            ..Default::default()
         };
         let rep_plus_10r =
             convert_rep_to_rep_plus_with_extra(&existing_rep, &extra_in, &[]).unwrap();
@@ -1902,6 +1951,43 @@ mod tests {
 
         let backups = BackupManager::new(&engine.support).list().unwrap();
         assert_eq!(backups.len(), 2);
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn repairs_existing_ios_rep_save_with_rep_plus_progression_marks() {
+        let home = std::env::temp_dir().join(format!("isaaccloud-local-fix-{}", Uuid::new_v4()));
+        let docs = home.join("Documents");
+        let rep_dir = docs.join("Repentance");
+        fs::create_dir_all(&rep_dir).unwrap();
+
+        let mut broken_ios = make_base_rep_save();
+        // Locate Sec 2 payload start and inject Rep+ Delirium bitmask `3` for Isaac (173), Lost (183), Bethany (404)
+        let sec2_payload_offset = 20 + 12 + 638 + 12;
+        for idx in [173_usize, 183, 404] {
+            let off = sec2_payload_offset + idx * 4;
+            broken_ios[off..off + 4].copy_from_slice(&3_u32.to_le_bytes());
+        }
+        crate::isaac_format::write_valid_checksum_for_tests(&mut broken_ios);
+
+        let rep_dest = rep_dir.join("rep_persistentgamedata3.dat");
+        fs::write(&rep_dest, &broken_ios).unwrap();
+
+        let engine = Engine::new(home.clone()).unwrap();
+        let converted = engine.convert_local_rep_plus_sync().unwrap();
+        assert_eq!(converted, vec![3]);
+
+        let fixed = fs::read(&rep_dest).unwrap();
+        for idx in [173_usize, 183, 404] {
+            let off = sec2_payload_offset + idx * 4;
+            let val = u32::from_le_bytes(fixed[off..off + 4].try_into().unwrap());
+            assert_eq!(val, 2);
+        }
+        let saved_extra = load_repplus_extra(&engine.support, 3);
+        assert_eq!(saved_extra.progression_marks.get(&173), Some(&3));
+        assert_eq!(saved_extra.progression_marks.get(&183), Some(&3));
+        assert_eq!(saved_extra.progression_marks.get(&404), Some(&3));
 
         let _ = fs::remove_dir_all(home);
     }
